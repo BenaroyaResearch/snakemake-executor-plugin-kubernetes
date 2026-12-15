@@ -85,6 +85,9 @@ jobs:
         run: |
           poetry install
 
+      - name: Run unit tests (no cluster)
+        run: poetry run pytest tests/test_scheduling.py -v
+
       - name: start minikube
         id: minikube
         uses: medyagh/setup-minikube@v0.0.14

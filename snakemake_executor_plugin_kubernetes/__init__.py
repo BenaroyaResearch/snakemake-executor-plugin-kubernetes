@@ -5,7 +5,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import time
-from typing import Any, AsyncGenerator, List, Optional, Self
+from typing import Any, AsyncGenerator, Dict, List, Optional, Self, Tuple, Union
 import uuid
 
 import kubernetes
@@ -73,6 +73,62 @@ def parse_custom_labels(args: List[str]) -> dict:
 
 def unparse_custom_labels(labels: dict) -> List[str]:
     return [f"{k}={v}" for k, v in labels.items()]
+
+
+def parse_node_selector(args: List[str]) -> Dict[str, str]:
+    """Parse key=value node selector entries into a dict."""
+    selector = {}
+    for arg in args:
+        key, sep, value = arg.partition("=")
+        if not sep or not key:
+            raise WorkflowError(f"Invalid node selector '{arg}', must be key=value.")
+        selector[key] = value
+    return selector
+
+
+DEFAULT_PREFERRED_NODE_WEIGHT = 50
+
+
+def parse_preferred_node_labels(args: List[str]) -> List[Tuple[str, str, int]]:
+    """Parse key=value[:weight] entries into (key, value, weight) tuples.
+
+    The weight is an integer from 1 to 100 and defaults to 50. A label value
+    cannot contain ':', so the last ':' always starts the weight.
+    """
+    terms = []
+    for arg in args:
+        key, sep, rest = arg.partition("=")
+        if not sep or not key:
+            raise WorkflowError(
+                f"Invalid preferred node label '{arg}', must be key=value[:weight]."
+            )
+        value, sep, weight_str = rest.rpartition(":")
+        if not sep:
+            terms.append((key, rest, DEFAULT_PREFERRED_NODE_WEIGHT))
+            continue
+        try:
+            weight = int(weight_str)
+        except ValueError:
+            weight = 0
+        if not 1 <= weight <= 100:
+            raise WorkflowError(
+                f"Invalid weight in preferred node label '{arg}', "
+                "must be an integer from 1 to 100."
+            )
+        terms.append((key, value, weight))
+    return terms
+
+
+def parse_supplemental_groups(args: List[Union[int, str]]) -> List[int]:
+    """Parse group ids into ints; each must be a non-negative integer."""
+    groups = []
+    for arg in args:
+        if isinstance(arg, bool) or not str(arg).isdecimal():
+            raise WorkflowError(
+                f"Invalid supplemental group '{arg}', must be a non-negative integer."
+            )
+        groups.append(int(arg))
+    return groups
 
 
 @dataclass
@@ -164,6 +220,44 @@ class ExecutorSettings(ExecutorSettingsBase):
             "nargs": "+",
         },
     )
+    priority_class_name: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "PriorityClass to set on each job pod (priorityClassName). "
+            "The class must exist in the cluster. Unset, pods get the "
+            "cluster's default priority."
+        },
+    )
+    node_selector: List[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Node labels each job pod requires (key=value), added to "
+            "its nodeSelector. A job's machine_type resource still sets "
+            "node.kubernetes.io/instance-type, and wins over an entry for "
+            "that key. For example: brivmrc.org/role=hpc",
+            "nargs": "+",
+        },
+    )
+    preferred_node_labels: List[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Node labels each job pod prefers (key=value or "
+            "key=value:weight, weight 1-100, default "
+            f"{DEFAULT_PREFERRED_NODE_WEIGHT}). Each adds a preferred node "
+            "affinity term beside the built-in brivmrc.org/role=hpc term "
+            "(weight 100). For example: brivmrc.org/tier=1:100",
+            "nargs": "+",
+        },
+    )
+    supplemental_groups: List[int] = field(
+        default_factory=list,
+        metadata={
+            "help": "Extra group ids for each job pod's "
+            "securityContext.supplementalGroups, e.g. an access group that an "
+            "NFS export checks in the request's AUTH_SYS gids. For example: 64739",
+            "nargs": "+",
+        },
+    )
 
 
 # Required:
@@ -198,6 +292,19 @@ class Executor(RemoteExecutor):
             kubernetes.config.load_incluster_config()
         except kubernetes.config.config_exception.ConfigException:
             kubernetes.config.load_kube_config()
+
+        # Parse these before register_secret(), so that a malformed entry
+        # fails the run without leaving a Secret behind in the namespace.
+        self.priority_class_name = self.workflow.executor_settings.priority_class_name
+        self.node_selector = parse_node_selector(
+            self.workflow.executor_settings.node_selector
+        )
+        self.preferred_node_labels = parse_preferred_node_labels(
+            self.workflow.executor_settings.preferred_node_labels
+        )
+        self.supplemental_groups = parse_supplemental_groups(
+            self.workflow.executor_settings.supplemental_groups
+        )
 
         self.k8s_cpu_scalar = self.workflow.executor_settings.cpu_scalar
         self.k8s_service_account_name = (
@@ -284,29 +391,24 @@ class Executor(RemoteExecutor):
                 kubernetes.client.V1VolumeMount(**mount_kwargs)
             )
 
-        # Node selector
-        node_selector = {}
+        # Node selector: the configured node_selector labels, plus the job's
+        # machine_type, which wins on node.kubernetes.io/instance-type.
+        node_selector = dict(self.node_selector)
         if "machine_type" in resources_dict.keys():
             node_selector["node.kubernetes.io/instance-type"] = resources_dict[
                 "machine_type"
             ]
             self.logger.debug(f"Set node selector for machine type: {node_selector}")
 
-        # Node affinity: prefer nodes with brivmrc.org/role=hpc
+        # Node affinity: prefer nodes with brivmrc.org/role=hpc, then any
+        # configured preferred_node_labels.
         node_affinity = kubernetes.client.V1NodeAffinity(
             preferred_during_scheduling_ignored_during_execution=[
-                kubernetes.client.V1PreferredSchedulingTerm(
-                    weight=100,
-                    preference=kubernetes.client.V1NodeSelectorTerm(
-                        match_expressions=[
-                            kubernetes.client.V1NodeSelectorRequirement(
-                                key="brivmrc.org/role",
-                                operator="In",
-                                values=["hpc"],
-                            )
-                        ]
-                    ),
-                )
+                preferred_node_term("brivmrc.org/role", "hpc", 100)
+            ]
+            + [
+                preferred_node_term(key, value, weight)
+                for key, value, weight in self.preferred_node_labels
             ]
         )
 
@@ -436,20 +538,28 @@ class Executor(RemoteExecutor):
                 f"Set service account name: {self.k8s_service_account_name}"
             )
 
-        # Set pod-level security context if runAsUser/runAsGroup specified
-        if self.k8s_run_as_user is not None or self.k8s_run_as_group is not None:
-            sc_kwargs = {}
-            if self.k8s_run_as_user is not None:
-                sc_kwargs["run_as_user"] = self.k8s_run_as_user
-            if self.k8s_run_as_group is not None:
-                sc_kwargs["run_as_group"] = self.k8s_run_as_group
-                sc_kwargs["fs_group"] = self.k8s_run_as_group
+        if self.priority_class_name:
+            pod_spec.priority_class_name = self.priority_class_name
+            self.logger.debug(f"Set priority class: {self.priority_class_name}")
+
+        # Set pod-level security context if runAsUser/runAsGroup or
+        # supplemental groups are specified
+        sc_kwargs = {}
+        if self.k8s_run_as_user is not None:
+            sc_kwargs["run_as_user"] = self.k8s_run_as_user
+        if self.k8s_run_as_group is not None:
+            sc_kwargs["run_as_group"] = self.k8s_run_as_group
+            sc_kwargs["fs_group"] = self.k8s_run_as_group
+        if self.supplemental_groups:
+            sc_kwargs["supplemental_groups"] = list(self.supplemental_groups)
+        if sc_kwargs:
             pod_spec.security_context = kubernetes.client.V1PodSecurityContext(
                 **sc_kwargs
             )
             self.logger.debug(
                 f"Set pod security context: runAsUser={self.k8s_run_as_user}, "
-                f"runAsGroup={self.k8s_run_as_group}"
+                f"runAsGroup={self.k8s_run_as_group}, "
+                f"supplementalGroups={self.supplemental_groups}"
             )
 
         # Workdir volume
@@ -877,3 +987,19 @@ UUID_NAMESPACE = uuid.uuid5(
 
 def get_uuid(name):
     return uuid.uuid5(UUID_NAMESPACE, name)
+
+
+def preferred_node_term(
+    key: str, value: str, weight: int
+) -> kubernetes.client.V1PreferredSchedulingTerm:
+    """A preferred node affinity term matching nodes labelled key=value."""
+    return kubernetes.client.V1PreferredSchedulingTerm(
+        weight=weight,
+        preference=kubernetes.client.V1NodeSelectorTerm(
+            match_expressions=[
+                kubernetes.client.V1NodeSelectorRequirement(
+                    key=key, operator="In", values=[value]
+                )
+            ]
+        ),
+    )
