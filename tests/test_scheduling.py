@@ -18,9 +18,11 @@ from snakemake_executor_plugin_kubernetes import (
     parse_node_selector,
     parse_preferred_node_labels,
     parse_supplemental_groups,
+    parse_tolerations,
 )
 
 HPC_TERM = ("brivmrc.org/role", "In", ["hpc"], 100)
+HPC_TOLERATION = ("brivmrc.org/role", "Equal", "hpc", "NoSchedule")
 
 
 def test_node_selector_parses_pairs():
@@ -83,6 +85,37 @@ def test_supplemental_groups_reject(arg):
         parse_supplemental_groups([arg])
 
 
+def test_tolerations_parse():
+    assert parse_tolerations(
+        [
+            "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule",
+            "dedicated:NoExecute",
+            "nvidia.com/gpu=:PreferNoSchedule",
+        ]
+    ) == [
+        ("brivmrc.org/reserved-for", "Equal", "pipeline-pilot", "NoSchedule"),
+        ("dedicated", "Exists", None, "NoExecute"),
+        ("nvidia.com/gpu", "Equal", "", "PreferNoSchedule"),
+    ]
+    assert parse_tolerations([]) == []
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        "brivmrc.org/reserved-for=pipeline-pilot",
+        "brivmrc.org/reserved-for",
+        "key=value:noschedule",
+        "key=value:",
+        ":NoSchedule",
+        "=value:NoSchedule",
+    ],
+)
+def test_tolerations_reject(arg):
+    with pytest.raises(WorkflowError):
+        parse_tolerations([arg])
+
+
 def test_cli_flags_reach_settings():
     plugin = ExecutorPluginRegistry().get_plugin("kubernetes")
     parser = snakemake.cli.get_argument_parser()
@@ -98,6 +131,8 @@ def test_cli_flags_reach_settings():
             "--kubernetes-supplemental-groups",
             "64739",
             "100",
+            "--kubernetes-tolerations",
+            "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule",
         ]
     )
     settings = plugin.get_settings(args)
@@ -105,6 +140,9 @@ def test_cli_flags_reach_settings():
     assert settings.node_selector == ["brivmrc.org/role=hpc", "a=b"]
     assert settings.preferred_node_labels == ["brivmrc.org/tier=1:100"]
     assert settings.supplemental_groups == [64739, 100]
+    assert settings.tolerations == [
+        "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule"
+    ]
 
 
 def test_profile_keys_reach_settings(tmp_path, monkeypatch):
@@ -118,6 +156,8 @@ def test_profile_keys_reach_settings(tmp_path, monkeypatch):
         "kubernetes-preferred-node-labels:\n"
         "  - brivmrc.org/tier=1:100\n"
         "kubernetes-supplemental-groups: [64739]\n"
+        "kubernetes-tolerations:\n"
+        "  - brivmrc.org/reserved-for=pipeline-pilot:NoSchedule\n"
     )
     monkeypatch.chdir(tmp_path)
     _, args = snakemake.cli.parse_args(["--profile", str(profile)])
@@ -126,6 +166,9 @@ def test_profile_keys_reach_settings(tmp_path, monkeypatch):
     assert settings.node_selector == ["brivmrc.org/role=hpc"]
     assert settings.preferred_node_labels == ["brivmrc.org/tier=1:100"]
     assert settings.supplemental_groups == [64739]
+    assert settings.tolerations == [
+        "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule"
+    ]
 
 
 def make_executor(tmp_path, settings):
@@ -173,6 +216,10 @@ def preferred_terms(pod_spec):
     ]
 
 
+def tolerations_of(pod_spec):
+    return [(t.key, t.operator, t.value, t.effect) for t in pod_spec.tolerations]
+
+
 def test_pod_spec_unchanged_when_unset(tmp_path):
     executor = make_executor(tmp_path, ExecutorSettings())
     pod_spec = submit_pod_spec(executor)
@@ -182,6 +229,7 @@ def test_pod_spec_unchanged_when_unset(tmp_path):
     node_affinity = pod_spec.affinity.node_affinity
     assert node_affinity.required_during_scheduling_ignored_during_execution is None
     assert pod_spec.security_context.supplemental_groups is None
+    assert tolerations_of(pod_spec) == [HPC_TOLERATION]
 
     pod_spec = submit_pod_spec(executor, machine_type="m5.large")
     assert pod_spec.node_selector == {"node.kubernetes.io/instance-type": "m5.large"}
@@ -247,3 +295,26 @@ def test_supplemental_groups_alone_create_security_context(tmp_path):
 def test_no_security_context_when_nothing_set(tmp_path):
     settings = ExecutorSettings(run_as_user=None, run_as_group=None)
     assert submit_pod_spec(make_executor(tmp_path, settings)).security_context is None
+
+
+def test_tolerations_follow_the_hpc_one(tmp_path):
+    settings = ExecutorSettings(
+        tolerations=[
+            "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule",
+            "dedicated:NoExecute",
+        ]
+    )
+    pod_spec = submit_pod_spec(make_executor(tmp_path, settings))
+    assert tolerations_of(pod_spec) == [
+        HPC_TOLERATION,
+        ("brivmrc.org/reserved-for", "Equal", "pipeline-pilot", "NoSchedule"),
+        ("dedicated", "Exists", None, "NoExecute"),
+    ]
+
+
+def test_malformed_toleration_fails_before_secret(tmp_path):
+    settings = ExecutorSettings(tolerations=["brivmrc.org/reserved-for=pipeline-pilot"])
+    with mock.patch.object(Executor, "register_secret") as register_secret:
+        with pytest.raises(WorkflowError):
+            make_executor(tmp_path, settings)
+    register_secret.assert_not_called()
