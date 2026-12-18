@@ -119,6 +119,37 @@ def parse_preferred_node_labels(args: List[str]) -> List[Tuple[str, str, int]]:
     return terms
 
 
+TOLERATION_EFFECTS = ("NoSchedule", "PreferNoSchedule", "NoExecute")
+
+
+def parse_tolerations(args: List[str]) -> List[Tuple[str, str, Optional[str], str]]:
+    """Parse KEY=VALUE:EFFECT or KEY:EFFECT entries into (key, operator, value,
+    effect) tuples.
+
+    KEY=VALUE:EFFECT tolerates the taint with that value (operator Equal), and
+    KEY:EFFECT any value of the key (operator Exists). The effect is required,
+    and there is no form without a key: a toleration of every taint is never
+    what a workflow means. A value cannot contain ':', so the last ':' always
+    starts the effect.
+    """
+    tolerations = []
+    for arg in args:
+        rest, sep, effect = arg.rpartition(":")
+        if not sep or effect not in TOLERATION_EFFECTS:
+            raise WorkflowError(
+                f"Invalid toleration '{arg}', must be KEY=VALUE:EFFECT or "
+                f"KEY:EFFECT, with EFFECT one of {', '.join(TOLERATION_EFFECTS)}."
+            )
+        key, eq, value = rest.partition("=")
+        if not key:
+            raise WorkflowError(f"Invalid toleration '{arg}': the key is required.")
+        if eq:
+            tolerations.append((key, "Equal", value, effect))
+        else:
+            tolerations.append((key, "Exists", None, effect))
+    return tolerations
+
+
 def parse_supplemental_groups(args: List[Union[int, str]]) -> List[int]:
     """Parse group ids into ints; each must be a non-negative integer."""
     groups = []
@@ -249,6 +280,17 @@ class ExecutorSettings(ExecutorSettingsBase):
             "nargs": "+",
         },
     )
+    tolerations: List[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Taints each job pod tolerates, beside the built-in "
+            "brivmrc.org/role=hpc:NoSchedule: KEY=VALUE:EFFECT, or KEY:EFFECT for "
+            "any value of the key. EFFECT is NoSchedule, PreferNoSchedule or "
+            "NoExecute. For example: "
+            "brivmrc.org/reserved-for=pipeline-pilot:NoSchedule",
+            "nargs": "+",
+        },
+    )
     supplemental_groups: List[int] = field(
         default_factory=list,
         metadata={
@@ -304,6 +346,9 @@ class Executor(RemoteExecutor):
         )
         self.supplemental_groups = parse_supplemental_groups(
             self.workflow.executor_settings.supplemental_groups
+        )
+        self.tolerations = parse_tolerations(
+            self.workflow.executor_settings.tolerations
         )
 
         self.k8s_cpu_scalar = self.workflow.executor_settings.cpu_scalar
@@ -450,6 +495,12 @@ class Executor(RemoteExecutor):
                     value="hpc",
                     effect="NoSchedule",
                 ),
+            ]
+            + [
+                kubernetes.client.V1Toleration(
+                    key=key, operator=operator, value=value, effect=effect
+                )
+                for key, operator, value, effect in self.tolerations
             ],
         )
         body.spec = kubernetes.client.V1JobSpec(
